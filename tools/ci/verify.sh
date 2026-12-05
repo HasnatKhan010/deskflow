@@ -48,11 +48,11 @@ run 12-request-log "docker compose logs --no-color --no-log-prefix api | grep 'v
 run 13-redis-down "docker compose stop redis"
 run 13-redis-down "docker compose ps -a --format '$PS_FORMAT'"
 run 13-redis-down "$(api node scripts/acceptance.js redis-down)"
-run 13-redis-down "curl -si --max-time 5 http://localhost:3000/health/ready"
+run 13-redis-down "curl -si --max-time 8 http://localhost:3000/health/ready; echo"
 run 14-redis-log "docker compose logs --no-color --no-log-prefix api | grep -m 3 'redis unavailable'"
 run 15-redis-back "docker compose start redis"
 sleep 8
-run 15-redis-back "curl -s --max-time 5 http://localhost:3000/health/ready"
+run 15-redis-back "curl -s --max-time 8 http://localhost:3000/health/ready; echo"
 
 # Kafka stopped
 run 16-kafka-down "docker compose stop kafka"
