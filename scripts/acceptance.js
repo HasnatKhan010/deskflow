@@ -137,8 +137,8 @@ async function kafkaBack(r) {
 
 async function failNotify(r) {
   r.section('(7) FAIL_NOTIFY=true: retries with back-off, then dead-letter topic');
-  const agent = await login('acme', 'agent1');
-  const ticket = (await api('POST', '/tickets', { token: agent.token, body: ticketBody('This notification will fail') })).body.data;
+  const customer = await login('acme', 'customer1');
+  const ticket = (await api('POST', '/tickets', { token: customer.token, body: ticketBody('This notification will fail') })).body.data;
   const row = await eventFor(ticket._id, 'ticket.created');
   console.log(`ticket ${ticket._id}, eventId ${row.eventId}`);
   const dead = await waitFor(async () => (await notification(row.eventId))?.status === 'dead', 90000, 500);
