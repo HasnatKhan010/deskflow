@@ -11,6 +11,7 @@ export const requestLogger = pinoHttp({
     res.setHeader('X-Correlation-Id', id);
     return id;
   },
+  quietReqLogger: true, // puts correlationId on every line written while serving the request
   customAttributeKeys: { reqId: 'correlationId', responseTime: 'durationMs' },
   customLogLevel: (_req, res, err) => (err || res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info'),
   customProps: (req) => (req.auth ? { tenantId: req.auth.tenantId, userId: req.auth.userId } : {}),
