@@ -38,7 +38,7 @@ assert.equal(await text('globex-count'), '0');
 notes.push('ticket:updated, ticket:typing, comment:added delivered to Acme only');
 
 await page.click('#drop');
-await waitText('customer-log', 'disconnected (transport');
+await waitText('customer-log', 'disconnected (forced close)');
 await page.waitForFunction(() => (document.getElementById('customer-log').textContent.match(/SNAPSHOT/g) ?? []).length >= 2);
 await page.waitForTimeout(500);
 await page.screenshot({ path: `${out}/socket-3-network-drop.png` });
