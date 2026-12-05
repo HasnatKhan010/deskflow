@@ -1,0 +1,30 @@
+{
+  "name": "deskflow",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DeskFlow - multi-tenant support-ticket SaaS backend (CSC337 Lab Assignment 3)",
+  "type": "module",
+  "engines": { "node": ">=22.0.0 <23" },
+  "scripts": {
+    "start": "node src/server.js",
+    "worker:notification": "node src/consumers/notification.js",
+    "worker:audit": "node src/consumers/audit.js",
+    "seed": "node scripts/seed.js",
+    "test:tenant": "node scripts/tenantTest.js",
+    "test:api": "node scripts/apiTest.js",
+    "demo": "node scripts/acceptance.js"
+  },
+  "dependencies": {
+    "bcryptjs": "3.0.3",
+    "express": "5.3.0",
+    "jsonwebtoken": "9.0.3",
+    "kafkajs": "2.2.4",
+    "mongoose": "9.13.2",
+    "pino": "10.4.0",
+    "pino-http": "11.0.0",
+    "redis": "5.12.5",
+    "socket.io": "4.8.4",
+    "socket.io-client": "4.8.4",
+    "zod": "4.6.7"
+  }
+}
