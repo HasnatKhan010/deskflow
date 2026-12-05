@@ -1,0 +1,136 @@
+// End-to-end checks of authentication, RBAC, workflow, pagination, sockets and health.
+import { randomUUID } from 'node:crypto';
+import { api, login, connectSocket, emit, waitFor, sleep, createReporter } from './lib.js';
+import { env } from '../src/config/env.js';
+
+const r = createReporter('apiTest.js - functional checks');
+const code = (res) => `${res.status} ${res.body?.error?.code ?? ''}`.trim();
+
+r.section('Registration and tokens');
+const slug = `initech-${randomUUID().slice(0, 8)}`;
+const registration = { companyName: 'Initech', slug, admin: { name: 'Initech Admin', email: `admin@${slug}.test`, password: env.seedPassword } };
+const reg = await api('POST', '/tenants', { body: registration });
+r.check('company registers tenant + first admin -> 201', reg.status === 201 && reg.body.data.admin.role === 'admin', code(reg));
+r.check('password hash is never returned', !JSON.stringify(reg.body).includes('passwordHash'));
+r.check('duplicate slug -> 409', (await api('POST', '/tenants', { body: registration })).status === 409);
+const session = await login(slug, 'admin');
+const rotated = await api('POST', '/auth/refresh', { body: { refreshToken: session.refreshToken } });
+r.check('refresh returns a new token pair', rotated.status === 200 && rotated.body.data.refreshToken !== session.refreshToken, code(rotated));
+r.check('old refresh token cannot be reused -> 401', (await api('POST', '/auth/refresh', { body: { refreshToken: session.refreshToken } })).status === 401);
+r.check('reuse revokes the whole token family -> 401', (await api('POST', '/auth/refresh', { body: { refreshToken: rotated.body.data.refreshToken } })).status === 401);
+const second = await login(slug, 'admin');
+r.check('logout -> 204', (await api('POST', '/auth/logout', { body: { refreshToken: second.refreshToken } })).status === 204);
+r.check('refresh after logout -> 401', (await api('POST', '/auth/refresh', { body: { refreshToken: second.refreshToken } })).status === 401);
+const wrong = await api('POST', '/auth/login', { body: { tenantSlug: slug, email: `admin@${slug}.test`, password: 'wrong-password' } });
+r.check('wrong password -> 401', wrong.status === 401, code(wrong));
+
+const admin = await login('acme', 'admin');
+const agent = await login('acme', 'agent1');
+const alice = await login('acme', 'customer1');
+const bob = await login('acme', 'customer2');
+
+r.section('Validation and the error format');
+const invalid = await api('POST', '/tickets', { token: alice.token, body: { title: 'x', priority: 'urgent' } });
+r.check('invalid body -> 400 with field details', invalid.status === 400 && invalid.body.error.details.length >= 2 && Boolean(invalid.body.error.correlationId), code(invalid));
+console.log(JSON.stringify(invalid.body, null, 2));
+r.check('malformed JSON -> 400', (await api('POST', '/tickets', { token: alice.token, raw: '{bad' })).body.error.code === 'INVALID_JSON');
+r.check('missing token -> 401', (await api('GET', '/tickets')).status === 401);
+r.check('forged token -> 401', (await api('GET', '/tickets', { token: 'a.b.c' })).status === 401);
+r.check('unknown route -> 404 in the same format', (await api('GET', '/nothing', { token: admin.token })).body.error.code === 'NOT_FOUND');
+r.check('bad id -> 400', (await api('GET', '/tickets/123', { token: admin.token })).status === 400);
+
+r.section('Role-based access control and ownership');
+const forbidden = await api('GET', '/users', { token: alice.token });
+r.check('customer lists users -> 403', forbidden.status === 403, code(forbidden));
+r.check('agent lists users -> 403', (await api('GET', '/users', { token: agent.token })).status === 403);
+r.check('agent reads audit -> 403', (await api('GET', '/audit', { token: agent.token })).status === 403);
+r.check('admin lists users -> 200', (await api('GET', '/users', { token: admin.token })).status === 200);
+const created = await api('POST', '/tickets', { token: alice.token, body: { title: 'Printer is on fire', description: 'Please help', priority: 'high' } });
+const ticket = created.body.data;
+r.check('customer creates a ticket -> 201 + Location', created.status === 201 && Boolean(created.headers.get('location')), code(created));
+r.check('other customer cannot read it -> 404', (await api('GET', `/tickets/${ticket._id}`, { token: bob.token })).status === 404);
+const bobList = (await api('GET', '/tickets?limit=100', { token: bob.token })).body.data;
+r.check('customers list only their own tickets', bobList.every((t) => t.createdBy === bob._id));
+r.check('customer cannot change status -> 403', (await api('PATCH', `/tickets/${ticket._id}/status`, { token: alice.token, body: { status: 'in_progress' } })).status === 403);
+r.check('customer cannot delete -> 403', (await api('DELETE', `/tickets/${ticket._id}`, { token: alice.token })).status === 403);
+r.check('agent cannot delete -> 403', (await api('DELETE', `/tickets/${ticket._id}`, { token: agent.token })).status === 403);
+
+r.section('Status workflow open -> in_progress -> resolved -> closed');
+const move = (status) => api('PATCH', `/tickets/${ticket._id}/status`, { token: agent.token, body: { status } });
+const skip = await move('closed');
+r.check('open -> closed -> 409', skip.status === 409, code(skip));
+r.check('open -> in_progress -> 200', (await move('in_progress')).status === 200);
+r.check('in_progress -> open -> 409', (await move('open')).status === 409);
+r.check('in_progress -> resolved -> 200', (await move('resolved')).status === 200);
+r.check('resolved -> closed -> 200', (await move('closed')).status === 200);
+r.check('closed -> anything -> 409', (await move('resolved')).status === 409);
+
+r.section('Assignment, filtering, pagination, comments, statistics');
+const assigned = await api('PATCH', `/tickets/${ticket._id}`, { token: agent.token, body: { assignee: agent._id } });
+r.check('agent assigns the ticket', assigned.body.data.assignee === agent._id, code(assigned));
+const filtered = (await api('GET', `/tickets?status=closed&priority=high&assignee=${agent._id}`, { token: agent.token })).body;
+r.check('filter by status, priority and assignee', filtered.data.length >= 1 && filtered.data.every((t) => t.status === 'closed' && t.priority === 'high' && t.assignee === agent._id));
+const paged = (await api('GET', '/tickets?page=2&limit=2', { token: agent.token })).body;
+r.check('pagination meta', paged.data.length === 2 && paged.meta.page === 2 && paged.meta.pages >= 3, JSON.stringify(paged.meta));
+r.check('limit above 100 -> 400', (await api('GET', '/tickets?limit=1000', { token: agent.token })).status === 400);
+const note = await api('POST', `/tickets/${ticket._id}/comments`, { token: alice.token, body: { body: 'Thank you' } });
+r.check('comment added -> 201', note.status === 201);
+r.check('comments listed with pagination', (await api('GET', `/tickets/${ticket._id}/comments`, { token: agent.token })).body.meta.total === 1);
+r.check('agent cannot edit a customer comment -> 403', (await api('PATCH', `/comments/${note.body.data._id}`, { token: agent.token, body: { body: 'edit' } })).status === 403);
+r.check('author edits own comment -> 200', (await api('PATCH', `/comments/${note.body.data._id}`, { token: alice.token, body: { body: 'Thanks!' } })).status === 200);
+r.check('author deletes own comment -> 204', (await api('DELETE', `/comments/${note.body.data._id}`, { token: alice.token })).status === 204);
+const stats = (await api('GET', '/stats', { token: admin.token })).body.data;
+r.check('GET /stats counts per status', stats.total === Object.values(stats.byStatus).reduce((a, b) => a + b, 0), JSON.stringify(stats.byStatus));
+const mine = (await api('GET', '/stats', { token: bob.token })).body.data;
+r.check('customer statistics cover only own tickets', mine.total === (await api('GET', '/tickets?limit=100', { token: bob.token })).body.meta.total);
+
+r.section('User management (admin)');
+const newUser = await api('POST', '/users', { token: admin.token, body: { name: 'Temp Agent', email: `temp-${randomUUID().slice(0, 8)}@acme.test`, password: env.seedPassword, role: 'agent' } });
+r.check('admin creates user -> 201', newUser.status === 201, code(newUser));
+const userId = newUser.body.data._id;
+r.check('admin updates user -> 200', (await api('PATCH', `/users/${userId}`, { token: admin.token, body: { name: 'Renamed Agent' } })).status === 200);
+r.check('admin deletes user -> 204', (await api('DELETE', `/users/${userId}`, { token: admin.token })).status === 204);
+r.check('admin cannot delete own account -> 409', (await api('DELETE', `/users/${admin._id}`, { token: admin.token })).status === 409);
+r.check('admin deletes the ticket -> 204', (await api('DELETE', `/tickets/${ticket._id}`, { token: admin.token })).status === 204);
+
+r.section('Socket.IO');
+const rejects = (token) => connectSocket(token).then((s) => { s.close(); return false; }, (e) => e.message === 'UNAUTHORIZED');
+r.check('handshake without a token is rejected', await rejects(undefined));
+r.check('handshake with an invalid token is rejected', await rejects('not-a-jwt'));
+const staffSocket = await connectSocket(agent.token);
+const aliceSocket = await connectSocket(alice.token);
+const bobSocket = await connectSocket(bob.token);
+const agentTwo = await connectSocket((await login('acme', 'agent2')).token);
+const online = await waitFor(() => staffSocket.received.find((e) => e.event === 'presence:agents' && e.data.length === 2));
+r.check('online-agents presence lists both agents', Boolean(online), online?.data.map((a) => a.name).join(', '));
+agentTwo.close();
+r.check('presence updates when an agent leaves', Boolean(await waitFor(() => staffSocket.received.some((e) => e.event === 'presence:agents' && e.data.length === 1 && e.at >= online.at))));
+const live = (await api('POST', '/tickets', { token: alice.token, body: { title: 'Socket test ticket', description: 'x' } })).body.data;
+await sleep(700);
+const got = (s, name) => s.received.some((e) => e.event === name);
+r.check('staff and owner receive ticket:created', got(staffSocket, 'ticket:created') && got(aliceSocket, 'ticket:created'));
+r.check('another customer receives nothing', !got(bobSocket, 'ticket:created'));
+r.check('owner opens the ticket room (ack)', (await emit(aliceSocket, 'ticket:open', { ticketId: live._id })).ok === true);
+r.check('other customer cannot open it', (await emit(bobSocket, 'ticket:open', { ticketId: live._id })).ok === false);
+await emit(staffSocket, 'ticket:open', { ticketId: live._id });
+await emit(staffSocket, 'ticket:typing', { ticketId: live._id, isTyping: true });
+r.check('ticket:typing reaches the other viewer', Boolean(await waitFor(() => got(aliceSocket, 'ticket:typing'), 3000)));
+await api('POST', `/tickets/${live._id}/comments`, { token: agent.token, body: { body: 'Looking into it' } });
+r.check('comment:added reaches the owner', Boolean(await waitFor(() => got(aliceSocket, 'comment:added'), 3000)));
+r.check('comment:added is not sent to another customer', !got(bobSocket, 'comment:added'));
+aliceSocket.close();
+await api('PATCH', `/tickets/${live._id}/status`, { token: agent.token, body: { status: 'in_progress' } }); // happens while offline
+const back = await connectSocket(alice.token);
+const resync = await emit(back, 'sync', { openTickets: [live._id] });
+r.check('after reconnect, the sync ack rejoins rooms', resync.snapshot.rooms.includes(`ticket:${live._id}`), `${resync.snapshot.rooms.length} rooms`);
+r.check('snapshot contains the changes missed while offline', resync.snapshot.open[0].ticket.status === 'in_progress' && resync.snapshot.open[0].comments.length === 1);
+[staffSocket, bobSocket, back].forEach((s) => s.close());
+await api('DELETE', `/tickets/${live._id}`, { token: admin.token });
+
+r.section('Health and logging');
+const ready = await api('GET', '/health/ready');
+r.check('/health/live -> 200', (await api('GET', '/health/live')).status === 200);
+r.check('/health/ready -> ok', ready.status === 200 && ready.body.status === 'ok', JSON.stringify(ready.body.checks));
+const traced = await api('GET', '/tickets', { token: admin.token, headers: { 'x-correlation-id': 'viva-demo-123' } });
+r.check('correlation id is echoed', traced.headers.get('x-correlation-id') === 'viva-demo-123');
+r.finish();
