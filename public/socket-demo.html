@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DeskFlow - two-tenant Socket.IO demonstration</title>
+<style>
+  body { font: 13px system-ui, sans-serif; margin: 16px; color: #17212b; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  .bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  button { padding: 6px 10px; cursor: pointer; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .panel { border: 1px solid #b9c4cf; border-radius: 6px; padding: 8px; min-width: 0; }
+  .panel h2 { font-size: 14px; margin: 0 0 4px; }
+  .state { font-weight: 600; }
+  .on { color: #0a7a35; } .off { color: #b3261e; }
+  .meta { margin: 4px 0; }
+  pre { background: #101820; color: #d6e2ee; padding: 8px; height: 420px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 11.5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>DeskFlow - two-tenant real-time demonstration (Socket.IO)</h1>
+<div class="bar">
+  <label>Seed password <input id="password" type="password"></label>
+  <button id="connect">Connect all three</button>
+  <button id="create">Acme customer: create ticket</button>
+  <button id="status">Acme agent: next status</button>
+  <button id="comment">Acme agent: type + comment</button>
+  <button id="drop">Acme customer: drop network</button>
+</div>
+<div class="grid" id="grid"></div>
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const CLIENTS = [
+  { key: 'customer', title: 'Acme customer', slug: 'acme', email: 'customer1@acme.test' },
+  { key: 'agent', title: 'Acme agent', slug: 'acme', email: 'agent1@acme.test' },
+  { key: 'globex', title: 'Globex agent', slug: 'globex', email: 'agent1@globex.test' },
+];
+let current = null; // ticket created in this session
+
+const grid = document.getElementById('grid');
+for (const c of CLIENTS) {
+  grid.insertAdjacentHTML('beforeend', `<div class="panel"><h2>${c.title} <small>${c.email}</small></h2>
+    <div class="state off" id="${c.key}-state">disconnected</div>
+    <div class="meta">ticket/comment events received: <b id="${c.key}-count">0</b></div>
+    <div class="meta">online agents: <span id="${c.key}-agents">-</span></div>
+    <pre id="${c.key}-log"></pre></div>`);
+  c.count = 0;
+  c.open = new Set();
+}
+
+const $ = (id) => document.getElementById(id);
+function log(c, text) {
+  const el = $(`${c.key}-log`);
+  el.textContent += `${new Date().toISOString().slice(11, 23)}  ${text}\n`;
+  el.scrollTop = el.scrollHeight;
+}
+function state(c, on, text) {
+  $(`${c.key}-state`).textContent = text;
+  $(`${c.key}-state`).className = `state ${on ? 'on' : 'off'}`;
+}
+async function call(c, method, path, body) {
+  const res = await fetch(`/api/v1${path}`, {
+    method,
+    headers: { 'content-type': 'application/json', ...(c.tokens && { authorization: `Bearer ${c.tokens.accessToken}` }) },
+    body: body && JSON.stringify(body),
+  });
+  const data = res.status === 204 ? null : await res.json();
+  if (!res.ok) throw new Error(`${res.status} ${data.error.message}`);
+  return data.data;
+}
+const expired = (token) => JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).exp * 1000 < Date.now() + 30000;
+async function freshToken(c) {
+  if (expired(c.tokens.accessToken)) {
+    c.tokens = await call({}, 'POST', '/auth/refresh', { refreshToken: c.tokens.refreshToken });
+    log(c, 'access token refreshed');
+  }
+  return c.tokens.accessToken;
+}
+
+function connect(c) {
+  // The auth callback runs on every (re)connection, so a reconnect always carries a valid token.
+  const socket = io({ auth: (cb) => freshToken(c).then((token) => cb({ token }), () => cb({})), reconnectionDelayMax: 2000 });
+  c.socket = socket;
+  socket.on('connect', async () => {
+    state(c, true, `connected (${socket.id})`);
+    log(c, 'connected');
+    // Runs after the first connect AND after every reconnect: rejoin rooms and take a fresh snapshot.
+    const ack = await socket.timeout(5000).emitWithAck('sync', { openTickets: [...c.open] });
+    if (!ack.ok) return log(c, `sync failed: ${ack.error.message}`);
+    const s = ack.snapshot;
+    $(`${c.key}-agents`).textContent = s.onlineAgents.map((a) => a.name).join(', ') || 'none';
+    log(c, `SNAPSHOT (ack): ${s.stats.total} visible tickets; open: ${s.open.map((o) => `#${o.ticket.number} ${o.ticket.status}`).join(', ') || '-'}`);
+    log(c, `rooms: ${s.rooms.map((r) => r.replace(/[a-f0-9]{18}([a-f0-9]{6})/g, '..$1')).join('  ')}`);
+  });
+  socket.on('disconnect', (reason) => {
+    state(c, false, `disconnected: ${reason}`);
+    log(c, `disconnected (${reason})`);
+    if (reason === 'io server disconnect') socket.connect();
+  });
+  socket.on('connect_error', (err) => {
+    log(c, `connect_error: ${err.message}`);
+    if (!socket.active) setTimeout(() => socket.connect(), 2000);
+  });
+  socket.on('presence:agents', (list) => { $(`${c.key}-agents`).textContent = list.map((a) => a.name).join(', ') || 'none'; });
+  socket.on('ticket:typing', (e) => log(c, `ticket:typing  ${e.name} ${e.isTyping ? 'is typing...' : 'stopped'}`));
+  for (const name of ['ticket:created', 'ticket:updated', 'comment:added']) {
+    socket.on(name, (e) => {
+      $(`${c.key}-count`).textContent = ++c.count;
+      log(c, name === 'comment:added' ? `${name}  "${e.comment.body}"` : `${name}  #${e.ticket.number} "${e.ticket.title}" [${e.ticket.status}]`);
+    });
+  }
+}
+
+const by = Object.fromEntries(CLIENTS.map((c) => [c.key, c]));
+const guard = (fn) => () => fn().catch((e) => log(by.customer, `ERROR ${e.message}`));
+
+$('connect').onclick = guard(async () => {
+  for (const c of CLIENTS) {
+    const data = await call({}, 'POST', '/auth/login', { tenantSlug: c.slug, email: c.email, password: $('password').value });
+    c.tokens = data.tokens;
+    connect(c);
+  }
+});
+$('create').onclick = guard(async () => {
+  log(by.customer, 'POST /api/v1/tickets');
+  current = await call(by.customer, 'POST', '/tickets', { title: 'Demo: e-mail not syncing', description: 'Created from the socket page', priority: 'high' });
+  for (const c of [by.customer, by.agent]) {
+    c.open.add(current._id);
+    await c.socket.emitWithAck('ticket:open', { ticketId: current._id });
+    log(c, `opened room ticket:..${current._id.slice(-6)}`);
+  }
+});
+$('status').onclick = guard(async () => {
+  const next = { open: 'in_progress', in_progress: 'resolved', resolved: 'closed' }[current.status];
+  log(by.agent, `PATCH status -> ${next}`);
+  current = await call(by.agent, 'PATCH', `/tickets/${current._id}/status`, { status: next });
+});
+$('comment').onclick = guard(async () => {
+  await by.agent.socket.emitWithAck('ticket:typing', { ticketId: current._id, isTyping: true });
+  await new Promise((r) => setTimeout(r, 400));
+  await call(by.agent, 'POST', `/tickets/${current._id}/comments`, { body: 'We are looking into it.' });
+  await by.agent.socket.emitWithAck('ticket:typing', { ticketId: current._id, isTyping: false });
+});
+$('drop').onclick = () => { log(by.customer, 'simulating a network drop'); by.customer.socket.io.engine.close(); };
+</script>
+</body>
+</html>
