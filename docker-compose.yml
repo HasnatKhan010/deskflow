@@ -7,6 +7,8 @@ x-app: &app
 
 x-env: &env
   NODE_ENV: production
+  # DNS lookups of a stopped container are slow and use libuv threads; a larger pool keeps them from blocking others.
+  UV_THREADPOOL_SIZE: 16
   MONGO_URI: mongodb://mongo:27017/deskflow
   REDIS_URL: redis://redis:6379
   KAFKA_BROKERS: kafka:9092

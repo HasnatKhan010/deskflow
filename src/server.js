@@ -4,6 +4,7 @@ import { createSocketServer } from './sockets/index.js';
 import { connectMongo, disconnectMongo } from './config/mongo.js';
 import { connectRedis, disconnectRedis } from './config/redis.js';
 import { startOutboxRelay, stopOutboxRelay } from './events/outbox.js';
+import { closeKafkaProbe } from './config/kafka.js';
 import { env } from './config/env.js';
 import { logger } from './lib/logger.js';
 
@@ -23,6 +24,7 @@ async function shutdown(signal) {
   setTimeout(() => process.exit(1), 8000).unref();
   await io.close(); // clients see a transport close and reconnect on their own
   await stopOutboxRelay();
+  await closeKafkaProbe();
   await disconnectRedis();
   await disconnectMongo();
   process.exit(0);

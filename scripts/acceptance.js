@@ -110,6 +110,7 @@ async function redisDown(r) {
   r.check('login limit still enforced (in-memory fallback)', codes.at(-1) === 429, codes.join(' '));
   const ready = await api('GET', '/health/ready');
   r.check('/health/ready reports degraded (HTTP 200)', ready.status === 200 && ready.body.status === 'degraded', `HTTP ${ready.status}`);
+  r.check('MongoDB and Kafka are still reported up', ready.body.checks.mongodb.status === 'up' && ready.body.checks.kafka.status === 'up', `mongodb=${ready.body.checks.mongodb.status} kafka=${ready.body.checks.kafka.status}`);
   console.log(JSON.stringify(ready.body, null, 2));
 }
 

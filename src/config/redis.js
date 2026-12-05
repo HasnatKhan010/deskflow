@@ -8,7 +8,7 @@ const COMMAND_TIMEOUT_MS = 300;
 export const redis = createClient({
   url: env.redisUrl,
   disableOfflineQueue: true, // fail immediately instead of queueing while Redis is down
-  socket: { connectTimeout: 500, reconnectStrategy: (retries) => Math.min(retries * 200, 2000) },
+  socket: { connectTimeout: 500, reconnectStrategy: (retries) => Math.min(retries * 500, 3000) },
 });
 
 let reportedDown = false;

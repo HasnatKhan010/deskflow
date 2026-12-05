@@ -30,19 +30,35 @@ export async function ensureTopics(kafka) {
   }
 }
 
-/** Readiness probe with a short deadline. A fresh admin client avoids reusing a broken connection. */
+let probe = null;
+
+/**
+ * Readiness probe with a short deadline. The admin connection is kept open between probes, so a healthy
+ * broker does not need a new DNS lookup each time; after any failure it is thrown away.
+ */
 export async function pingKafka() {
-  const admin = createKafka('deskflow-health', { retries: 0 }).admin();
+  const current = probe;
+  const admin = current ?? createKafka('deskflow-health', { retries: 0 }).admin();
   try {
     await withTimeout(
       (async () => {
-        await admin.connect();
-        await admin.fetchTopicMetadata({ topics: [TOPIC_EVENTS] });
+        if (!current) await admin.connect();
+        await admin.describeCluster();
       })(),
-      2000,
+      2500,
       'kafka ping',
     );
-  } finally {
+    if (probe && probe !== admin) admin.disconnect().catch(() => {});
+    else probe = admin;
+  } catch (err) {
+    if (probe === admin) probe = null;
     admin.disconnect().catch(() => {});
+    throw err;
   }
+}
+
+export async function closeKafkaProbe() {
+  const old = probe;
+  probe = null;
+  await old?.disconnect().catch(() => {});
 }
